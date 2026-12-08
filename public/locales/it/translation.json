@@ -196,7 +196,7 @@
   "config.brandTagHelp": "Aggiunge il valore della colonna 'brand' come tag del prodotto. Negli aggiornamenti si applica solo se 'Tags' è attivo.",
   "config.salesChannels": "Canali di vendita",
   "config.salesChannelsHelp": "Seleziona i canali in cui i prodotti verranno pubblicati alla creazione (solo CREATE, non UPDATE).",
-  "config.markets": "Mercati",
+  "config.markets": "Cataloghi",
   "config.marketsHelp": "Alla creazione dei prodotti, i mercati non selezionati vengono disattivati (solo CREATE). Lascia vuoto per non modificare i mercati. I prodotti esistenti non vengono modificati.",
   "config.noMarkets": "Nessun mercato pubblicabile in questo negozio.",
   "config.noChannels": "Nessun canale rilevato.",
