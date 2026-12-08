@@ -10,6 +10,7 @@ import { getActivePriceRules, calculatePriceSync } from "./price-rules.server";
 import { checkDuplicate, logDuplicate, logExternalDuplicate } from "./duplicate-detection.server";
 import { rateLimitedGraphql } from "./import-locks.server";
 import { getAutomaticCollectionIds } from "./collections.server";
+import { enforceMarkets } from "./channels.server";
 import {
   mapCsvRowToBulkCreateInput,
   mapCsvRowToBulkUpdateInput,
@@ -1213,6 +1214,11 @@ async function retryPostProcess(
       });
       mapping.postProcessStatus = "complete";
     }
+
+    // Mercados: apagar los MarketCatalog NO seleccionados (solo CREATE;
+    // enforceMarkets nunca lanza — los errores solo se loguean)
+    await enforceMarkets(shopDomain, mapping.shopifyProductId, config?.marketIds,
+      (q, v) => withRetry(() => gql(admin, q, { variables: v }, shopDomain), `retry-markets-${sku}`));
   }
 
   // Step 3: Mark complete (images are handled separately by image queue if present)
@@ -2280,6 +2286,11 @@ async function handleMutationOpFinished(job: any, op: any, admin: any, status: s
       }
 
       if (!channelsDeferred) {
+        // Mercados: apagar los MarketCatalog NO seleccionados (solo CREATE;
+        // si el publish se difirió lo hará el finalize de retryPostProcess)
+        await enforceMarkets(job.shopDomain, product.id, config?.marketIds,
+          (q, v) => withRetry(() => gql(admin, q, { variables: v }, job.shopDomain), `markets-${meta.sku}`));
+
         await prisma.productMapping.update({
           where: { shopDomain_supplierSku: { shopDomain: job.shopDomain, supplierSku: meta.sku } },
           data: { postProcessStatus: "complete", postProcessError: null },
@@ -2849,6 +2860,10 @@ async function finalizeBulkImport(job: any, admin: any): Promise<void> {
                   where: { id: mapping.id },
                   data: { postProcessStatus: "complete", postProcessError: null },
                 }).catch(() => {});
+                // Mercados: el producto acaba de existir/publicarse → apagar los
+                // MarketCatalog NO seleccionados (mismo criterio que en el create)
+                await enforceMarkets(job.shopDomain, mapping.shopifyProductId, config?.marketIds,
+                  (q, v) => withRetry(() => gql(admin, q, { variables: v }, job.shopDomain), `finalize-markets-${mapping.supplierSku}`));
               } else {
                 console.error(`[Bulk] Finalize channels SKU ${mapping.supplierSku}: userErrors:`, JSON.stringify(errs));
                 await prisma.productMapping.update({

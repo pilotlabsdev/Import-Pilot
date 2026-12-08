@@ -847,9 +847,38 @@ export default function Config() {
               </BlockStack>
               </div>
 
-              {/* Mercados ocultos: Shopify publica automáticamente en todos los mercados/catalogos al crear.
-                  Habilitar de nuevo si Shopify permite publicación selectiva por mercado en el futuro. */}
-              <input type="hidden" name="marketIds" value="[]" />
+              <div data-tutorial="markets">
+              <BlockStack gap="200">
+                <Text as="h3" variant="headingSm">
+                  {t("config.markets")}
+                </Text>
+                <Text as="p" tone="subdued">
+                  {t("config.marketsHelp")}
+                </Text>
+                {markets.filter((m) => m.publicationId).length === 0 ? (
+                  <Text as="p" tone="subdued">{t("config.noMarkets")}</Text>
+                ) : (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "8px" }}>
+                    {markets.filter((m) => m.publicationId).map((mk) => (
+                      <Checkbox
+                        key={mk.publicationId as string}
+                        label={mk.name}
+                        checked={selectedMarkets.includes(mk.publicationId as string)}
+                        onChange={() => {
+                          setSelectedMarkets((prev) =>
+                            prev.includes(mk.publicationId as string)
+                              ? prev.filter((id) => id !== mk.publicationId)
+                              : [...prev, mk.publicationId as string]
+                          );
+                          markDirty();
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+                <input type="hidden" name="marketIds" value={JSON.stringify(selectedMarkets)} />
+              </BlockStack>
+              </div>
 
               <Checkbox
                 label={t("config.noStockZero")}

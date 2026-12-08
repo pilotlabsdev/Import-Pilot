@@ -8,6 +8,7 @@ import { getLocationId } from "./location.server";
 import { checkDuplicate, logExternalDuplicate } from "./duplicate-detection.server";
 import { rateLimitedGraphql } from "./import-locks.server";
 import { getAutomaticCollectionIds, getCollectionConditionsSourceId } from "./collections.server";
+import { enforceMarkets } from "./channels.server";
 import { ensureMetafieldDefinitions } from "./metafield-definitions";
 import shopify from "~/shopify.server";
 
@@ -2925,6 +2926,11 @@ async function processProduct({
       }
     } else {
     }
+
+    // Mercados: apagar los MarketCatalog NO seleccionados (solo CREATE;
+    // enforceMarkets nunca lanza — los errores solo se loguean)
+    await enforceMarkets(shopDomain, productId, config.marketIds,
+      (q, v) => graphqlWithRetry(admin, q, v));
 
     result.created++;
   }
