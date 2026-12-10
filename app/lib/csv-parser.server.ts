@@ -202,6 +202,49 @@ function networkFeedError(url: string, err: any): Error {
   return new Error(`Error de red descargando el feed: ${detail} — URL: ${url}`);
 }
 
+/**
+ * ¿Termina `text` dentro de un campo entrecomillado (es decir: la fila sigue
+ * en la línea siguiente)?
+ *
+ * Regla RFC 4180: solo ABRE comillas una `"` que empieza un campo —justo tras
+ * un delimitador o al inicio del texto—. Una `"` en medio de un campo sin
+ * entrecomillar es un carácter literal y NO continúa la fila.
+ *
+ * Por qué importa: las descripciones de los feeds traen comillas de pulgadas
+ * sin entrecomillar (`...Unity-Max 27"<br/>...`). La versión anterior contaba
+ * la paridad de TODAS las comillas de la línea, así que cada fila con un número
+ * impar de comillas sueltas se marcaba "incompleta" y se concatenaba con las
+ * siguientes hasta que la paridad cuadraba — tragándose ~13.600 de las 29.263
+ * filas del feed de Megasur (y arruinando las columnas de las 2.012 filas con
+ * comilla suelta, porque todo lo que iba tras la comilla quedaba "entrecomillado").
+ */
+function endsInsideQuotedField(text: string, delimiter: string): boolean {
+  let inQuotes = false;
+  // Si el campo actual ya tiene contenido, una `"` posterior es literal.
+  let fieldHasContent = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < text.length && text[i + 1] === '"') i++; // "" = comilla literal
+        else {
+          inQuotes = false;
+          fieldHasContent = true;
+        }
+      }
+    } else if (ch === '"' && !fieldHasContent) {
+      inQuotes = true; // comilla al inicio de campo -> abre
+      fieldHasContent = true;
+    } else if (ch === delimiter) {
+      fieldHasContent = false; // nuevo campo
+    } else if (ch !== "\n" && ch !== "\r") {
+      fieldHasContent = true;
+    }
+  }
+  return inQuotes;
+}
+
 export function parseCSVLine(line: string, delimiter: string = "|"): string[] {
   const result: string[] = [];
   let current = "";
@@ -225,15 +268,16 @@ export function parseCSVLine(line: string, delimiter: string = "|"): string[] {
       } else {
         current += char;
       }
+    } else if (char === '"' && current === "") {
+      // Solo abre si empieza el campo (RFC 4180). `current === ""` significa
+      // que no se ha consumido ningún carácter desde el último delimitador.
+      // Una `"` en medio de un campo (27", style="x") es literal.
+      inQuotes = true;
+    } else if (char === delimiter) {
+      result.push(current.trim());
+      current = "";
     } else {
-      if (char === '"') {
-        inQuotes = true;
-      } else if (char === delimiter) {
-        result.push(current.trim());
-        current = "";
-      } else {
-        current += char;
-      }
+      current += char;
     }
   }
 
@@ -251,10 +295,29 @@ export function autoDetectDelimiter(sample: string): string {
   for (const d of candidates) {
     const counts = lines.map((line) => {
       let count = 0;
+      // Misma regla RFC 4180 que parseCSVLine: una `"` en medio de un campo
+      // (p. ej. `27"`) no abre comillas, así que no protege el delimitador.
       let inQuotes = false;
+      let fieldHasContent = false;
       for (let i = 0; i < line.length; i++) {
-        if (line[i] === '"') inQuotes = !inQuotes;
-        else if (line[i] === d && !inQuotes) count++;
+        const ch = line[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (i + 1 < line.length && line[i + 1] === '"') i++;
+            else {
+              inQuotes = false;
+              fieldHasContent = true;
+            }
+          }
+        } else if (ch === '"' && !fieldHasContent) {
+          inQuotes = true;
+          fieldHasContent = true;
+        } else if (ch === d) {
+          if (!inQuotes) count++;
+          fieldHasContent = false;
+        } else {
+          fieldHasContent = true;
+        }
       }
       return count;
     });
@@ -343,19 +406,8 @@ export async function* streamCSV(
             const trimmed = rawLine.trim();
             if (!trimmed) continue;
 
-            let inQuotes = false;
-            for (let i = 0; i < trimmed.length; i++) {
-              const ch = trimmed[i];
-              if (ch === '"') {
-                if (i + 1 < trimmed.length && trimmed[i + 1] === '"') {
-                  i++;
-                } else {
-                  inQuotes = !inQuotes;
-                }
-              }
-            }
-
-            if (inQuotes) {
+            // ¿La fila sigue en la línea siguiente? Regla RFC 4180 (ver helper).
+            if (endsInsideQuotedField(trimmed, effectiveDelimiter || ",")) {
               incompleteLine = rawLine;
               continue;
             }
@@ -459,10 +511,13 @@ export async function* streamCSVFromBuffer(
   for (const rawLine of lines) {
     incompleteLine += rawLine;
     const trimmed = incompleteLine.trimEnd();
-    const quoteCount = (trimmed.match(/"/g) || []).length;
-    const inQuotes = quoteCount % 2 !== 0;
 
-    if (inQuotes) {
+    if (effectiveDelimiter === null) {
+      effectiveDelimiter = autoDetectDelimiter(trimmed);
+    }
+
+    // ¿La fila sigue en la línea siguiente? Regla RFC 4180 (ver helper).
+    if (endsInsideQuotedField(trimmed, effectiveDelimiter || "|")) {
       incompleteLine += "\n";
       continue;
     }
@@ -471,10 +526,6 @@ export async function* streamCSVFromBuffer(
     incompleteLine = "";
 
     if (fullLine.trim() === "") continue;
-
-    if (effectiveDelimiter === null) {
-      effectiveDelimiter = autoDetectDelimiter(fullLine);
-    }
 
     lineNumber++;
     if (lineNumber === 1) {
