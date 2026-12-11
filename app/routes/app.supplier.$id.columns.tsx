@@ -17,7 +17,7 @@ import {
 import { prisma, getConfigById, getEffectiveUrl, getSourceKey } from "~/lib/db.server";
 import { resolveFileUrl } from "~/lib/storage.server";
 import { safeAuthenticate } from "~/shopify.server";
-import { getCachedHeaders } from "~/lib/csv-cache.server";
+import { getCachedHeaders, getFeedFile } from "~/lib/csv-cache.server";
 import { parseSystemError } from "~/lib/system-errors";
 import { useTranslation } from "react-i18next";
 
@@ -61,7 +61,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
     let csvHeaders: string[] = [];
     try {
       const url = getEffectiveUrl(config);
-      if (url) csvHeaders = await getCachedHeaders(config.id, await resolveFileUrl(url), config.csvDelimiter || "auto");
+      if (url) csvHeaders = await getCachedHeaders(config.id, await getFeedFile(config.id, await resolveFileUrl(url)), config.csvDelimiter || "auto");
     } catch {}
 
     const headerSet = new Set(csvHeaders);

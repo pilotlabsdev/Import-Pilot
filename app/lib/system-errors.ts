@@ -156,6 +156,16 @@ const TEMPLATE_PATTERNS: Array<{
     extractVars: () => ({}),
   },
   {
+    // "Datos incompletos del proveedor: se recibieron 6 lineas de las esperadas 251985. ..."
+    // (descarga limpia HTTP 200 pero truncada: PHP del proveedor muerto a mitad)
+    prefix: "Datos incompletos del proveedor",
+    key: "systemError.feed_truncated",
+    extractVars: (s) => {
+      const m = s.match(/se recibieron (\d+) lineas de las esperadas (\d+)/);
+      return { received: m?.[1] || "—", expected: m?.[2] || "—" };
+    },
+  },
+  {
     prefix: "No se puede descargar de Google",
     key: "systemError.google_not_shared",
     extractVars: () => ({}),

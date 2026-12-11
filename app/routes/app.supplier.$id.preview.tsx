@@ -11,7 +11,6 @@ import {
   DataTable,
   InlineStack,
   Pagination,
-  ProgressBar,
   Spinner,
   Text,
 } from "@shopify/polaris";
@@ -20,7 +19,9 @@ import { SearchableMultiSelect } from "~/components/SearchableMultiSelect";
 import { parseSystemError } from "~/lib/system-errors";
 import { useTranslation } from "react-i18next";
 
-const CHUNK_SIZE = 5000;
+// Ventana de la tabla que pide al servidor. El feed completo (251k filas /
+// 54MB) NUNCA se manda al navegador: el servidor pagina 50 filas por peticion.
+const TABLE_PAGE_SIZE = 50;
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const { session } = await safeAuthenticate(request);
@@ -38,11 +39,10 @@ export default function Preview() {
   const [filteredTotal, setFilteredTotal] = useState(0);
   const [importFilteredTotal, setImportFilteredTotal] = useState(0);
   const [stats, setStats] = useState<{ creates: number; updates: number; unchanged: number; excluded: number } | null>(null);
-  const [statsLoading, setStatsLoading] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [loadingProgress, setLoadingProgress] = useState(0);
-  const [loadingPhase, setLoadingPhase] = useState<"idle" | "streaming" | "stats">("idle");
+  const [loadingPhase, setLoadingPhase] = useState<"idle" | "window" | "stats">("idle");
   const [error, setError] = useState<string | null>(null);
+  const [feedWarning, setFeedWarning] = useState<{ received: number; expected: number } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const loadingRef = useRef(false);
   const loadIdRef = useRef(0);
@@ -114,7 +114,26 @@ export default function Preview() {
     setLoadingPhase("idle");
   }, []);
 
-  const loadPreviewStream = useCallback(async (reset = true) => {
+  const buildPreviewParams = useCallback((pageN: number, withStats: boolean, force: boolean) => {
+    const params = new URLSearchParams({
+      shop: shopDomain,
+      page: String(pageN),
+      perPage: String(TABLE_PAGE_SIZE),
+      configId,
+      computeStats: withStats ? "1" : "0",
+    });
+    if (force) params.set("forceRefresh", "1");
+    if (selectedSkus.length > 0) params.set("filterSkus", selectedSkus.join(","));
+    if (selectedCategories.length > 0) params.set("filterCategories", selectedCategories.join(","));
+    return params;
+  }, [shopDomain, configId, selectedSkus, selectedCategories]);
+
+  // Una peticion = UNA ventana de 50 filas que pagina el servidor (el feed
+  // entero nunca viaja al navegador). `withStats` solo en carga inicial o
+  // cambio de filtro: los stats son globales, al navegar de pagina se reutilizan.
+  const fetchPreviewWindow = useCallback(async (pageN: number, opts?: { reset?: boolean; force?: boolean; withStats?: boolean }) => {
+    const reset = opts?.reset ?? false;
+    const withStats = opts?.withStats ?? reset;
     if (loadingRef.current) stopLoading();
     await new Promise(r => setTimeout(r, 50));
 
@@ -124,97 +143,44 @@ export default function Preview() {
     loadingRef.current = true;
 
     if (reset) {
-      setPreview([]);
       setPage(1);
       setFilteredTotal(0);
-      setLoadingProgress(0);
+      setFeedWarning(null);
     }
     setLoading(true);
     setError(null);
-    setStats(null);
-    setLoadingPhase("streaming");
+    if (withStats) setStats(null);
+    setLoadingPhase(withStats ? "stats" : "window");
 
     try {
-      let currentPage = 1;
-      let allItems: any[] = reset ? [] : [...preview];
-      let total = 0;
-      let fTotal = 0;
-      let impTotal = 0;
-
-      while (!controller.signal.aborted) {
-        const params = new URLSearchParams({
-          shop: shopDomain,
-          page: String(currentPage),
-          perPage: String(CHUNK_SIZE),
-          configId,
-          computeStats: "0",
-        });
-        if (selectedSkus.length > 0) params.set("filterSkus", selectedSkus.join(","));
-        if (selectedCategories.length > 0) params.set("filterCategories", selectedCategories.join(","));
-
-        const res = await fetch(`/api/preview?${params}`, { signal: controller.signal });
-        if (!res.ok) {
-          if (res.status === 401) {
-            throw new Error(t("common.sessionExpired") || "Sesión expirada. Recarga la página.");
-          }
-          const text = await res.text().catch(() => "");
-          throw new Error(text || `HTTP ${res.status}`);
+      const params = buildPreviewParams(pageN, withStats, opts?.force ?? false);
+      const res = await fetch(`/api/preview?${params}`, { signal: controller.signal });
+      if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error(t("common.sessionExpired") || "Sesión expirada. Recarga la página.");
         }
-        const d = await res.json();
-
-        if (loadIdRef.current !== myLoadId) return;
-
-        if (d.error) {
-          const parsed = parseSystemError(d.error);
-          setError(t(parsed.key, parsed.vars || {}));
-          break;
-        }
-
-        const newItems = d.preview || [];
-        allItems = [...allItems, ...newItems];
-        total = d.totalRows || 0;
-        fTotal = d.filteredTotal || 0;
-        impTotal = d.importFilteredTotal || 0;
-
-        setPreview([...allItems]);
-        setTotalRows(total);
-        setFilteredTotal(fTotal);
-        setImportFilteredTotal(impTotal);
-        setPage(currentPage);
-        setLoadingProgress(allItems.length);
-
-        if (newItems.length < CHUNK_SIZE || allItems.length >= total) {
-          break;
-        }
-
-        currentPage++;
-        await new Promise(r => setTimeout(r, 50));
+        const text = await res.text().catch(() => "");
+        throw new Error(text || `HTTP ${res.status}`);
       }
+      const d = await res.json();
 
       if (loadIdRef.current !== myLoadId) return;
 
-      if (!controller.signal.aborted && fTotal > 0) {
-        setLoadingPhase("stats");
-        try {
-          const statsParams = new URLSearchParams({
-            shop: shopDomain,
-            configId,
-            computeStats: "1",
-            page: "1",
-            perPage: "1",
-          });
-          if (selectedSkus.length > 0) statsParams.set("filterSkus", selectedSkus.join(","));
-          if (selectedCategories.length > 0) statsParams.set("filterCategories", selectedCategories.join(","));
-          const statsRes = await fetch(`/api/preview?${statsParams}`, { signal: controller.signal });
-          if (statsRes.ok) {
-            const sd = await statsRes.json();
-            if (loadIdRef.current !== myLoadId) return;
-            setStats(sd.stats || { creates: 0, updates: 0, unchanged: 0, excluded: 0 });
-          }
-        } catch {}
+      if (d.error) {
+        const parsed = parseSystemError(d.error);
+        setError(t(parsed.key, parsed.vars || {}));
+        return;
       }
+
+      setPreview(d.preview || []);
+      setTotalRows(d.totalRows || 0);
+      setFilteredTotal(d.filteredTotal || 0);
+      setImportFilteredTotal(d.importFilteredTotal || 0);
+      setPage(pageN);
+      if (d.stats) setStats(d.stats);
+      setFeedWarning(d.feedWarning || null);
     } catch (e: any) {
-      if (e?.name !== "AbortError") {
+      if (e?.name !== "AbortError" && loadIdRef.current === myLoadId) {
         setError(e.message);
       }
     } finally {
@@ -224,7 +190,15 @@ export default function Preview() {
         setLoading(false);
       }
     }
-  }, [shopDomain, configId, selectedSkus, selectedCategories, stopLoading]);
+  }, [buildPreviewParams, stopLoading, t]);
+
+  const loadPreviewStream = useCallback((reset = true, force = false) => {
+    return fetchPreviewWindow(1, { reset, force, withStats: true });
+  }, [fetchPreviewWindow]);
+
+  const loadPage = useCallback((pageN: number) => {
+    return fetchPreviewWindow(pageN, { reset: false, withStats: false });
+  }, [fetchPreviewWindow]);
 
   useEffect(() => { loadPreviewStream(true); }, []);
   useEffect(() => {
@@ -234,17 +208,10 @@ export default function Preview() {
   useEffect(() => { if (filterBySku) { setSkuOffset(0); fetchSkuOptions(""); } }, [filterBySku]);
 
   const [page, setPage] = useState(1);
-  const totalPages = Math.ceil(filteredTotal / CHUNK_SIZE);
+  const tableTotalPages = Math.max(1, Math.ceil(filteredTotal / TABLE_PAGE_SIZE));
 
-  const [tablePage, setTablePage] = useState(1);
-  const TABLE_PAGE_SIZE = 50;
-
-  const isLoadingChunks = loadingPhase === "streaming";
   const isLoadingStats = loadingPhase === "stats";
-  const progressPercent = filteredTotal > 0 ? Math.min((loadingProgress / filteredTotal) * 100, 100) : 0;
   const hasAnyPreviewFilter = (filterBySku && selectedSkus.length > 0) || (filterByCategory && selectedCategories.length > 0);
-
-  useEffect(() => { setTablePage(1); }, [preview.length, filterBySku, filterByCategory, selectedSkus, selectedCategories]);
 
   const rows = preview.map((p) => {
     const priceDiff = p.shopifyPrice !== null && Math.abs(p.regularPrice - p.shopifyPrice) > 0.001;
@@ -294,8 +261,8 @@ export default function Preview() {
     ];
   });
 
-  const tableTotalPages = Math.ceil(rows.length / TABLE_PAGE_SIZE);
-  const tableRows = rows.slice((tablePage - 1) * TABLE_PAGE_SIZE, tablePage * TABLE_PAGE_SIZE);
+  // La ventana ya llega paginada del servidor: `rows` es exactamente la pagina actual
+  const tableRows = rows;
 
   return (
     <BlockStack gap="400">
@@ -345,10 +312,10 @@ export default function Preview() {
               />
             )}
             <InlineStack gap="200">
-              <Button variant="primary" onClick={() => loadPreviewStream(true)} disabled={isLoadingChunks}>
-                {isLoadingChunks ? t("common.loading") : t("preview.updatePreview")}
+              <Button variant="primary" onClick={() => loadPreviewStream(true, true)} disabled={loading}>
+                {loading ? t("common.loading") : t("preview.updatePreview")}
               </Button>
-              {isLoadingChunks && (
+              {loading && (
                 <Button onClick={stopLoading}>
                   {t("common.stop")}
                 </Button>
@@ -358,32 +325,24 @@ export default function Preview() {
         </Card>
         </div>
 
-        {isLoadingChunks && (
-          <Card>
-            <BlockStack gap="200">
-              <InlineStack gap="300" blockAlign="center">
-                <Spinner size="small" />
-                <Text as="p">
-                  {t("preview.loadingChunk", {
-                    loaded: loadingProgress.toLocaleString(),
-                    total: filteredTotal > 0 ? filteredTotal.toLocaleString() : "?"
-                  })}
-                </Text>
-              </InlineStack>
-              {filteredTotal > 0 && (
-                <ProgressBar progress={Math.round(progressPercent)} size="small" />
-              )}
-            </BlockStack>
-          </Card>
-        )}
-
-        {isLoadingStats && (
+        {loading && (
           <Card>
             <InlineStack gap="300" blockAlign="center">
               <Spinner size="small" />
-              <Text as="p">{t("preview.loadingStats")}</Text>
+              <Text as="p">{isLoadingStats ? t("preview.loadingStats") : t("common.loading")}</Text>
             </InlineStack>
           </Card>
+        )}
+
+        {feedWarning && (
+          <Banner tone="warning">
+            <Text as="p">
+              {t("preview.feedShrunkWarning", {
+                received: feedWarning.received.toLocaleString(),
+                expected: feedWarning.expected.toLocaleString(),
+              })}
+            </Text>
+          </Banner>
         )}
 
         {error && (
@@ -419,7 +378,7 @@ export default function Preview() {
               <Card>
                 <BlockStack gap="100">
                   <Text as="p" variant="headingXl" alignment="center">
-                    {stats === null ? (statsLoading || isLoadingStats ? "..." : "-") : stats.creates.toLocaleString()}
+                    {stats === null ? (isLoadingStats ? "..." : "-") : stats.creates.toLocaleString()}
                   </Text>
                   <Text as="p" variant="bodySm" tone="subdued" alignment="center">{t("preview.toCreate")}</Text>
                 </BlockStack>
@@ -427,7 +386,7 @@ export default function Preview() {
               <Card>
                 <BlockStack gap="100">
                   <Text as="p" variant="headingXl" alignment="center">
-                    {stats === null ? (statsLoading || isLoadingStats ? "..." : "-") : stats.updates.toLocaleString()}
+                    {stats === null ? (isLoadingStats ? "..." : "-") : stats.updates.toLocaleString()}
                   </Text>
                   <Text as="p" variant="bodySm" tone="subdued" alignment="center">{t("preview.toUpdate")}</Text>
                 </BlockStack>
@@ -435,7 +394,7 @@ export default function Preview() {
               <Card>
                 <BlockStack gap="100">
                   <Text as="p" variant="headingXl" alignment="center">
-                    {stats === null ? (statsLoading || isLoadingStats ? "..." : "-") : stats.unchanged.toLocaleString()}
+                    {stats === null ? (isLoadingStats ? "..." : "-") : stats.unchanged.toLocaleString()}
                   </Text>
                   <Text as="p" variant="bodySm" tone="subdued" alignment="center">{t("common.unchanged")}</Text>
                 </BlockStack>
@@ -443,7 +402,7 @@ export default function Preview() {
               <Card>
                 <BlockStack gap="100">
                   <Text as="p" variant="headingXl" alignment="center">
-                    {stats === null ? (statsLoading || isLoadingStats ? "..." : "-") : stats.excluded.toLocaleString()}
+                    {stats === null ? (isLoadingStats ? "..." : "-") : stats.excluded.toLocaleString()}
                   </Text>
                   <Text as="p" variant="bodySm" tone="subdued" alignment="center">{t("common.excluded")}</Text>
                 </BlockStack>
@@ -462,11 +421,11 @@ export default function Preview() {
               {tableTotalPages > 1 && (
                 <div style={{ marginTop: "1rem", display: "flex", justifyContent: "center" }}>
                   <Pagination
-                    label={`${tablePage} / ${tableTotalPages}`}
-                    hasPrevious={tablePage > 1}
-                    onPrevious={() => setTablePage((p) => Math.max(1, p - 1))}
-                    hasNext={tablePage < tableTotalPages}
-                    onNext={() => setTablePage((p) => Math.min(tableTotalPages, p + 1))}
+                    label={`${page} / ${tableTotalPages}`}
+                    hasPrevious={page > 1}
+                    onPrevious={() => { if (!loading) loadPage(page - 1); }}
+                    hasNext={page < tableTotalPages}
+                    onNext={() => { if (!loading) loadPage(page + 1); }}
                   />
                 </div>
               )}

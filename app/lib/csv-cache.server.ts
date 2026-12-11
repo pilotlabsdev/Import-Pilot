@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { streamFile } from "./csv-parser.server";
+import crypto from "node:crypto";
+import { streamFile, downloadFile, isExcelUrl } from "./csv-parser.server";
+import { prisma } from "./db.server";
 
 interface CacheEntry {
   categories: string[];
@@ -11,65 +13,36 @@ interface CacheEntry {
   createdAt: number;
 }
 
-interface RowCacheEntry {
-  rows: Array<Record<string, string | undefined>>;
-  headers: string[];
-  createdAt: number;
-  byteSize: number;
-}
-
 const cache = new Map<string, CacheEntry>();
-const rowCache = new Map<string, RowCacheEntry>();
 const MAX_ENTRIES = 50;
-const MAX_ROW_ENTRIES = 10;
-// Cap de memoria: solo LRU por entradas no limita nada — 10 feeds completos
-// (miles de filas × ~30 columnas) podían ocupar cientos de MB en RAM.
-const MAX_ROW_CACHE_BYTES = 64 * 1024 * 1024;
-let rowCacheBytes = 0;
 const TTL_MS = 60 * 60 * 1000;
 // URLs remotas SIN validación (el servidor no manda ETag/Last-Modified o el
 // HEAD falla): no sabemos cuándo regenera el proveedor el fichero, así que la
 // caducamos antes. Con validación usable se mantiene TTL_MS (la clave ya
 // cambia sola al cambiar el fichero).
-const REMOTE_UNVALIDATED_TTL_MS = 10 * 60 * 1000;
+const REMOTE_UNVALIDATED_TTL_MS = 15 * 60 * 1000;
 // Cadencia mínima entre comprobaciones HEAD de la misma URL remota: evita
 // martillear al proveedor cuando el usuario recarga el preview seguido.
 const REMOTE_CHECK_TTL_MS = 3 * 60 * 1000;
+// Tras un HEAD fallido (timeout/405/caído) se espera más antes de reintentar:
+// no cuesta 5s en cada petición ni martillea a un proveedor caído.
+const REMOTE_CHECK_FAIL_TTL_MS = 10 * 60 * 1000;
 const REMOTE_HEAD_TIMEOUT_MS = 5000;
 const REMOTE_CHECK_MAX_ENTRIES = 100;
 
-function estimateRowCacheBytes(
-  rows: Array<Record<string, string | undefined>>,
-  headers: string[]
-): number {
-  // Heurística: longitud de celdas + overhead por celda (clave del objeto V8)
-  let bytes = 0;
-  for (const row of rows) {
-    for (const h of headers) bytes += (row[h]?.length || 0) + 32;
-  }
-  return bytes;
-}
-
-function deleteRowCache(key: string): void {
-  const entry = rowCache.get(key);
-  if (entry) {
-    rowCacheBytes -= entry.byteSize;
-    rowCache.delete(key);
-  }
-}
-
-function evictOldestRowCache(protectKey?: string): void {
-  let oldestKey = "";
-  let oldestTime = Infinity;
-  for (const [k, v] of rowCache) {
-    if (k === protectKey) continue;
-    if (v.createdAt < oldestTime) {
-      oldestTime = v.createdAt;
-      oldestKey = k;
-    }
-  }
-  if (oldestKey) deleteRowCache(oldestKey);
-}
+// ---- Caché en disco del feed crudo (feeds grandes: 250k filas / 54MB) ----
+// Un feed así no cabe en memoria, así que se descarga UNA vez a disco y todas
+// las lecturas (preview, opciones, columnas, imports) pasan por aqui: 1
+// descarga por TTL en vez de una por peticion. El preview ya no depende de
+// que el proveedor aguante 51 descargas seguidas.
+const FEED_CACHE_DIR = process.env.FEED_CACHE_DIR || path.join(process.cwd(), "feed-cache");
+const FEED_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024; // LRU por mtime
+const FEED_REFRESH_FAIL_BACKOFF_MS = 10 * 60 * 1000;
+// Guardia anti-truncamiento: si una descarga limpia (HTTP 200, sin error)
+// trae menos del 50% de las lineas del ultimo feed bueno, se considera
+// cortada (el PHP de proveedores frágiles muere a mitad y cierra limpio).
+const SUSPECT_RATIO = 0.5;
+const SUSPECT_MIN_LINES = 1000;
 
 function makeCacheKey(configId: string, url: string, delimiter: string): string {
   return `${configId}|${url}|${delimiter}`;
@@ -109,8 +82,10 @@ function dedupe<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 // Resultado de la última comprobación HEAD por URL remota. `value` es lo que
-// se usa en la clave de caché ("" = sin validación usable -> TTL corto).
-const remoteCheckCache = new Map<string, { value: string; at: number }>();
+// se usa en la clave de caché ("" = sin validación usable -> TTL corto);
+// `failed` distingue "el HEAD no respondió" (backoff largo) de "respondió
+// pero sin validadores" (se reintentará pronto por si el servidor los manda).
+const remoteCheckCache = new Map<string, { value: string; at: number; failed: boolean }>();
 const remoteCheckInflight = new Map<string, Promise<string>>();
 
 function pruneRemoteChecks(): void {
@@ -142,13 +117,17 @@ export async function getFileModTime(url: string): Promise<string> {
 
   // URL remota: caché del resultado para no repetir HEAD en cada petición
   const hit = remoteCheckCache.get(url);
-  if (hit && Date.now() - hit.at < REMOTE_CHECK_TTL_MS) return hit.value;
+  if (hit) {
+    const checkTtl = hit.failed ? REMOTE_CHECK_FAIL_TTL_MS : REMOTE_CHECK_TTL_MS;
+    if (Date.now() - hit.at < checkTtl) return hit.value;
+  }
 
   const running = remoteCheckInflight.get(url);
   if (running) return running;
 
   const p = (async (): Promise<string> => {
     let value = "";
+    let failed = false;
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), REMOTE_HEAD_TIMEOUT_MS);
@@ -160,15 +139,18 @@ export async function getFileModTime(url: string): Promise<string> {
             res.headers.get("last-modified") ||
             res.headers.get("content-md5") ||
             "";
+        } else {
+          failed = true; // 405/403... el servidor rechaza HEAD -> backoff
         }
       } finally {
         clearTimeout(timer);
       }
     } catch {
-      // Timeout / red / 405... -> sin validación, TTL corto. No es error.
+      // Timeout / red -> sin validación y backoff largo. No es error.
+      failed = true;
       value = "";
     }
-    remoteCheckCache.set(url, { value, at: Date.now() });
+    remoteCheckCache.set(url, { value, at: Date.now(), failed });
     pruneRemoteChecks();
     return value;
   })().finally(() => {
@@ -189,11 +171,6 @@ export function invalidateCache(configId: string): void {
   for (const key of cache.keys()) {
     if (key.startsWith(configId + "|")) {
       cache.delete(key);
-    }
-  }
-  for (const key of [...rowCache.keys()]) {
-    if (key.startsWith(configId + "|")) {
-      deleteRowCache(key);
     }
   }
 }
@@ -377,74 +354,245 @@ export async function getCachedHeaders(
   });
 }
 
-export async function getCachedCsvRows(
+// ===================== Caché en disco del feed crudo =====================
+// (documentación en la cabecera del fichero)
+
+interface FeedFileInfo {
+  path: string;
+  /** Presente si el usuario aceptó a proposito un feed muy menor al anterior (forceRefresh). */
+  warning?: { received: number; expected: number };
+}
+
+function sha1(s: string): string {
+  return crypto.createHash("sha1").update(s).digest("hex");
+}
+
+/** Extensión del fichero cacheado: preserva .xlsx/.xls/.ods (isExcelUrl la mira), de más .csv. */
+function feedCacheExt(url: string): string {
+  try {
+    const ext = path.extname(new URL(url).pathname).toLowerCase();
+    if (ext === ".xlsx" || ext === ".xls" || ext === ".ods") return ext;
+  } catch {}
+  return ".csv";
+}
+
+/** Nº de lineas del fichero (para la guardia anti-truncamiento). \n es 1 byte: sin problemas de particion. */
+async function countFileLines(filePath: string): Promise<number> {
+  const buf = await fs.readFile(filePath);
+  let n = 0;
+  for (let i = 0; i < buf.length; i++) if (buf[i] === 10) n++;
+  if (buf.length > 0 && buf[buf.length - 1] !== 10) n++;
+  return n;
+}
+
+/** Baseline anti-truncamiento solo aplica a la MISMA URL (si cambia el proveedor en la config, no hay referencia). */
+async function getLastGoodBaseline(configId: string, feedKey: string): Promise<number | null> {
+  try {
+    const c = await prisma.importConfig.findUnique({
+      where: { id: configId },
+      select: { lastGoodRowCount: true, lastGoodFeedKey: true },
+    });
+    if (!c || c.lastGoodRowCount == null) return null;
+    if (c.lastGoodFeedKey !== feedKey) return null;
+    return c.lastGoodRowCount;
+  } catch (e: any) {
+    console.warn(`[FeedCache] No se pudo leer lastGoodRowCount: ${e?.message}`);
+    return null;
+  }
+}
+
+async function recordGoodBaseline(
+  configId: string,
+  feedKey: string,
+  lines: number,
+  reset: boolean
+): Promise<void> {
+  try {
+    const c = await prisma.importConfig.findUnique({
+      where: { id: configId },
+      select: { lastGoodRowCount: true, lastGoodFeedKey: true },
+    });
+    const current = c?.lastGoodFeedKey === feedKey ? (c?.lastGoodRowCount ?? 0) : 0;
+    // Normal: solo crece (una descarga un poco menor no baja la referencia).
+    // reset (forceRefresh) o URL nueva: se guarda tal cual.
+    if (reset || c?.lastGoodFeedKey !== feedKey || lines > current) {
+      await prisma.importConfig.update({
+        where: { id: configId },
+        data: { lastGoodRowCount: lines, lastGoodFeedKey: feedKey },
+      });
+    }
+  } catch (e: any) {
+    console.warn(`[FeedCache] No se pudo guardar lastGoodRowCount: ${e?.message}`);
+  }
+}
+
+function isSuspectRowCount(lastGood: number | null, lines: number): boolean {
+  return lastGood !== null && lastGood >= SUSPECT_MIN_LINES && lines < Math.floor(lastGood * SUSPECT_RATIO);
+}
+
+/**
+ * Descarga a disco con guardia anti-truncamiento.
+ *
+ * Proveedores frágiles (PHP que muere a mitad) cierran la conexion limpiamente
+ * con HTTP 200 y un cuerpo corto: sin esta guardia el parser lo acepta como un
+ * feed bueno de 6 filas. Aquí: si las lineas recibidas son <50% del ultimo
+ * feed bueno, se reintenta una vez y, si persiste, se descarta y se lanza el
+ * error systemError.feed_truncated (patroneado en system-errors.ts).
+ * `forceRefresh` (botón "Actualizar preview") acepta a proposito el recuento
+ * nuevo — p.ej. si el proveedor ha reducido el catalogo de verdad — y la
+ * respuesta incluye `feedWarning` para avisar en el UI.
+ */
+async function downloadFeedWithGuard(
   configId: string,
   url: string,
-  delimiter: string,
-  forceRefresh: boolean = false
-): Promise<{ rows: Array<Record<string, string | undefined>>; headers: string[] }> {
-  const modTime = await getFileModTime(url);
-  const key = makeCacheKey(configId, url, delimiter) + `|rows|${modTime}`;
+  dest: string,
+  opts?: { forceRefresh?: boolean }
+): Promise<FeedFileInfo> {
+  const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
+  const checkLines = !isExcelUrl(url) && !isExcelUrl(dest);
+  const feedKey = sha1(url);
+  let warning: FeedFileInfo["warning"];
 
-  if (!forceRefresh) {
-    const cached = rowCache.get(key);
-    if (cached && Date.now() - cached.createdAt < ttlFor(url, modTime)) {
-      return { rows: cached.rows, headers: cached.headers };
+  try {
+    await downloadFile(url, tmp);
+
+    if (checkLines) {
+      let lines = await countFileLines(tmp);
+      const lastGood = await getLastGoodBaseline(configId, feedKey);
+
+      if (isSuspectRowCount(lastGood, lines)) {
+        if (opts?.forceRefresh) {
+          // Aceptación explicita del usuario del recuento nuevo.
+          warning = { received: lines, expected: lastGood! };
+          await recordGoodBaseline(configId, feedKey, lines, true);
+          console.warn(`[FeedCache] forceRefresh acepta feed reducido: ${lines} lineas (antes ${lastGood}) — ${configId}`);
+        } else {
+          console.warn(`[FeedCache] Sospecha de truncado (${lines} lineas vs ${lastGood} buenas) — reintento para ${configId}`);
+          await fs.rm(tmp, { force: true }).catch(() => {});
+          await downloadFile(url, tmp);
+          lines = await countFileLines(tmp);
+          if (isSuspectRowCount(lastGood, lines)) {
+            throw new Error(
+              `Datos incompletos del proveedor: se recibieron ${lines} lineas de las esperadas ${lastGood}. Reintenta mas tarde; si el catalogo ha cambiado de verdad, pulsa "Actualizar preview".`
+            );
+          }
+          await recordGoodBaseline(configId, feedKey, lines, false);
+        }
+      } else {
+        await recordGoodBaseline(configId, feedKey, lines, false);
+      }
     }
-  } else {
-    deleteRowCache(key);
+
+    await fs.rename(tmp, dest);
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw e;
   }
 
-  return dedupe(key, async () => {
-    const startTime = Date.now();
-    const rows: Array<Record<string, string | undefined>> = [];
-    let headers: string[] = [];
-    let streamError: string | null = null;
+  await evictFeedCache(dest);
+  return { path: dest, warning };
+}
 
+/** LRU por mtime del propio directorio de caché (nunca toca el fichero recien usado). */
+async function evictFeedCache(keepPath: string): Promise<void> {
+  try {
+    const names = await fs.readdir(FEED_CACHE_DIR);
+    const files: Array<{ name: string; size: number; mtime: number }> = [];
+    let total = 0;
+    for (const name of names) {
+      if (name.includes(".tmp-")) continue;
+      const st = await fs.stat(path.join(FEED_CACHE_DIR, name)).catch(() => null);
+      if (!st || !st.isFile()) continue;
+      files.push({ name, size: st.size, mtime: st.mtimeMs });
+      total += st.size;
+    }
+    if (total <= FEED_CACHE_MAX_BYTES) return;
+    files.sort((a, b) => a.mtime - b.mtime); // mas antiguo primero
+    for (const f of files) {
+      if (total <= FEED_CACHE_MAX_BYTES) break;
+      if (path.join(FEED_CACHE_DIR, f.name) === keepPath) continue;
+      const ok = await fs.rm(path.join(FEED_CACHE_DIR, f.name), { force: true }).then(() => true).catch(() => false);
+      if (ok) total -= f.size;
+    }
+  } catch {}
+}
+
+// Refresco en segundo plano (stale-while-revalidate): si el fichero en disco
+// esta caducado, se SIRVE YA y la descarga nueva corre en background — una
+// peticion normal jamas espera la red. Si el refresh falla, se sigue sirviendo
+// el fichero anterior (y no se reintenta 10 min: backoff).
+const feedRefreshInflight = new Set<string>();
+const feedRefreshFailures = new Map<string, number>();
+
+function scheduleFeedRefresh(configId: string, url: string, dest: string): void {
+  const name = path.basename(dest);
+  if (feedRefreshInflight.has(name)) return;
+  const lastFail = feedRefreshFailures.get(name) || 0;
+  if (Date.now() - lastFail < FEED_REFRESH_FAIL_BACKOFF_MS) return;
+  feedRefreshInflight.add(name);
+  void (async () => {
     try {
-      for await (const item of streamFile(url, delimiter)) {
-        if (headers.length === 0) headers = item.headers;
-        rows.push(item.row);
-      }
+      await downloadFeedWithGuard(configId, url, dest);
+      feedRefreshFailures.delete(name);
+      console.log(`[FeedCache] Feed refrescado en segundo plano: ${name}`);
     } catch (e: any) {
-      streamError = e?.message || String(e);
-      console.error(`[CsvCache] Stream error after ${rows.length} rows: ${streamError}`);
+      feedRefreshFailures.set(name, Date.now());
+      console.warn(`[FeedCache] Refresh en segundo plano fallo, se sirve el fichero anterior: ${e?.message}`);
+    } finally {
+      feedRefreshInflight.delete(name);
     }
+  })();
+}
 
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+/**
+ * Fichero local con el feed, listo para streamFile().
+ *
+ * - URL http(s) normal (proveedor, Drive, Sheets) → se descarga una vez a
+ *   disco y se sirve de ahi mientras no caduque (TTL:1h con validadores del
+ *   servidor, 15min sin ellos). Caducado → se sirve el actual y se refresca
+ *   en segundo plano (nunca se espera la red en una peticion normal).
+ * - forceRefresh ("Actualizar preview") → descarga sincrona nueva (acepta el
+ *   recuento aunque baje, con feedWarning).
+ * - Presigned del bucket / rutas locales / data: → se devuelven tal cual
+ *   (S3 es rapido y fiable; no merece caché en disco).
+ */
+export async function getFeedFileWithInfo(
+  configId: string,
+  url: string,
+  opts?: { forceRefresh?: boolean }
+): Promise<FeedFileInfo> {
+  if (!/^https?:\/\//i.test(url) || url.includes("X-Amz-") || url.includes("Signature=")) {
+    return { path: url };
+  }
 
-    // Don't cache if stream errored with partial data — next request will retry
-    if (streamError && rows.length > 0) {
-      console.warn(`[CsvCache] NOT caching ${rows.length} partial rows due to stream error — will retry next request`);
-      return { rows, headers };
-    }
+  await fs.mkdir(FEED_CACHE_DIR, { recursive: true }).catch(() => {});
 
-    // Entrada única más grande que todo el cap → no cachear (devolver datos
-    // y listo; la próxima petición re-streama, igual que sin caché)
-    const byteSize = estimateRowCacheBytes(rows, headers);
-    if (byteSize > MAX_ROW_CACHE_BYTES) {
-      console.warn(
-        `[CsvCache] Entrada de ${rows.length} filas (~${Math.round(byteSize / (1024 * 1024))}MB) supera el cap de rowCache — no se cachea`
-      );
-      return { rows, headers };
-    }
+  const modTime = await getFileModTime(url); // HEAD con backoff de fallos
+  const ttl = ttlFor(url, modTime);
+  const name = `${sha1(url)}-${sha1(modTime || "v")}${feedCacheExt(url)}`;
+  const dest = path.join(FEED_CACHE_DIR, name);
 
-    // Reemplazo de posible entrada previa de la misma clave (TTL expirada)
-    deleteRowCache(key);
-    rowCache.set(key, { rows, headers, createdAt: Date.now(), byteSize });
-    rowCacheBytes += byteSize;
+  const stat = await fs.stat(dest).catch(() => null);
+  if (stat && !opts?.forceRefresh) {
+    if (Date.now() - stat.mtimeMs < ttl) return { path: dest };
+    scheduleFeedRefresh(configId, url, dest);
+    return { path: dest };
+  }
 
-    // Evict LRU hasta respetar límite de ENTRADAS y de BYTES
-    // (nunca se echa la entrada recién insertada)
-    while (
-      (rowCache.size > MAX_ROW_ENTRIES || rowCacheBytes > MAX_ROW_CACHE_BYTES) &&
-      rowCache.size > 1
-    ) {
-      evictOldestRowCache(key);
-    }
+  // Primera vez o actualizacion explicita: descarga sincrona con dedupe
+  // (peticiones concurrentes comparten la misma descarga).
+  return dedupe(`feed:${name}${opts?.forceRefresh ? ":force" : ""}`, () =>
+    downloadFeedWithGuard(configId, url, dest, opts)
+  );
+}
 
-    return { rows, headers };
-  });
+export async function getFeedFile(
+  configId: string,
+  url: string,
+  opts?: { forceRefresh?: boolean }
+): Promise<string> {
+  const info = await getFeedFileWithInfo(configId, url, opts);
+  return info.path;
 }
 
 export function getCacheStats(): { entries: number; maxEntries: number; ttlMs: number } {

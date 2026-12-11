@@ -2,15 +2,26 @@ import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { prisma, getOrCreateConfig, getEffectiveUrl, getSourceKey } from "~/lib/db.server";
 import { resolveFileUrl } from "~/lib/storage.server";
-import { isExcluded, parseExcludeFieldRules, getExcludedFields } from "~/lib/csv-parser.server";
-import { getCachedCsvRows } from "~/lib/csv-cache.server";
+import { isExcluded, parseExcludeFieldRules, getExcludedFields, streamFile } from "~/lib/csv-parser.server";
+import { getFeedFileWithInfo } from "~/lib/csv-cache.server";
 import { calculatePriceSync, getActivePriceRules } from "~/lib/price-rules.server";
 import { getLocationId } from "~/lib/location.server";
 import { safeAuthenticate } from "~/shopify.server";
 
 type ShopifySkuData = { productId: string; variantId: string; inventoryItemId: string | null; stock: number; price: number; compareAtPrice: number; totalStock: number };
 
-const shopifyCache = new Map<string, { data: Map<string, ShopifySkuData>; expiresAt: number }>();
+// Caché de datos de Shopify por tienda. `checked` = SKUs ya consultados
+// (incluidos los que NO existen) para no re-consultarlos; `complete` = se
+// escaneo el shop entero, asi que cualquier SKU esta resuelto. Sin cobertura,
+// una ventana de 50 filas solo cachearia 50 SKUs y las siguientes ventanas
+// verian productos existentes como "crear".
+type ShopifyCacheEntry = {
+  data: Map<string, ShopifySkuData>;
+  checked: Set<string>;
+  complete: boolean;
+  expiresAt: number;
+};
+const shopifyCache = new Map<string, ShopifyCacheEntry>();
 const SHOPIFY_CACHE_TTL = 5 * 60 * 1000;
 
 interface PreviewResultCache {
@@ -24,18 +35,18 @@ interface PreviewResultCache {
 const previewResultCache = new Map<string, PreviewResultCache>();
 const PREVIEW_RESULT_TTL = 5 * 60 * 1000;
 
-function getShopifyCache(shopDomain: string): Map<string, ShopifySkuData> | null {
+function getShopifyCache(shopDomain: string): ShopifyCacheEntry | null {
   const entry = shopifyCache.get(shopDomain);
   if (entry && entry.expiresAt > Date.now()) {
-    console.log(`[Preview] Using cached Shopify data for ${shopDomain} (${entry.data.size} SKUs)`);
-    return entry.data;
+    console.log(`[Preview] Using cached Shopify data for ${shopDomain} (${entry.data.size} SKUs${entry.complete ? ", shop completo" : ""})`);
+    return entry;
   }
   if (entry) shopifyCache.delete(shopDomain);
   return null;
 }
 
-function setShopifyCache(shopDomain: string, data: Map<string, ShopifySkuData>): void {
-  shopifyCache.set(shopDomain, { data, expiresAt: Date.now() + SHOPIFY_CACHE_TTL });
+function setShopifyCache(shopDomain: string, entry: ShopifyCacheEntry): void {
+  shopifyCache.set(shopDomain, entry);
 }
 
 async function fetchShopifySkusByBatch(
@@ -128,30 +139,72 @@ async function fetchShopifySkusByBatch(
   return map;
 }
 
+/** Nº de productos del shop (1 petición) → decide escaneo completo vs lotes de SKU. */
+async function countShopProducts(admin: any): Promise<number | null> {
+  try {
+    const res: Response = await admin.graphql(`#graphql
+      query { productsCount(limit: null) { count precision } }`);
+    const json: any = await res.json();
+    if (json.errors) {
+      console.error(`[Preview] productsCount errors:`, JSON.stringify(json.errors).substring(0, 300));
+      return null;
+    }
+    return json.data?.productsCount?.count ?? null;
+  } catch (e: any) {
+    console.error(`[Preview] productsCount failed:`, e?.message);
+    return null;
+  }
+}
+
 async function fetchAllShopifySkus(
   admin: any,
   locationId: string,
   shopDomain: string,
   csvSkus: string[]
 ): Promise<Map<string, ShopifySkuData>> {
-  const cached = getShopifyCache(shopDomain);
-  if (cached) return cached;
-
   const startTime = Date.now();
-  let result: Map<string, ShopifySkuData>;
+  let entry = getShopifyCache(shopDomain);
+  if (!entry) {
+    entry = { data: new Map(), checked: new Set(), complete: false, expiresAt: Date.now() + SHOPIFY_CACHE_TTL };
+  }
 
-  if (csvSkus.length > 0) {
-    console.log(`[Preview] Fetching ${csvSkus.length} SKUs from Shopify by batch...`);
-    result = await fetchShopifySkusByBatch(admin, locationId, csvSkus);
-  } else {
+  // SKUs que faltan por consultar (los no encontrados tambien se marcan:
+  // ya se sabe que no estan en el shop)
+  const missing = entry.complete ? [] : csvSkus.filter((s) => !entry.checked.has(s.toLowerCase()));
+
+  if (csvSkus.length === 0 && !entry.complete) {
+    // Sin SKUs del CSV: escaneo completo del shop (comportamiento previo)
     console.log(`[Preview] No CSV SKUs, falling back to full product scan...`);
-    result = await fetchFullProductScan(admin, locationId);
+    entry.data = await fetchFullProductScan(admin, locationId);
+    entry.complete = true;
+  } else if (missing.length > 0) {
+    // Coste comparado: escanear el shop entero (productsCount/250 paginas, x2
+    // por traer todas las variantes) vs buscar por lotes de 50 SKUs. Con un
+    // shop pequeño y un feed de 250k filas el escaneo gana por goleada
+    // (6 peticiones vs 5.040).
+    const shopCount = await countShopProducts(admin);
+    const scanCost = shopCount !== null ? Math.ceil(shopCount / 250) * 2 : Infinity;
+    const batchCost = Math.ceil(missing.length / 50);
+
+    if (scanCost < batchCost) {
+      console.log(`[Preview] Full product scan (shop≈${shopCount}) para ${missing.length} SKUs del CSV (escaneo=${scanCost} vs lotes=${batchCost})...`);
+      entry.data = await fetchFullProductScan(admin, locationId);
+      entry.complete = true;
+    } else {
+      console.log(`[Preview] Fetching ${missing.length} SKUs from Shopify by batch...`);
+      const fetched = await fetchShopifySkusByBatch(admin, locationId, missing);
+      for (const [k, v] of fetched) entry.data.set(k, v);
+    }
+    for (const s of csvSkus) entry.checked.add(s.toLowerCase());
+  } else {
+    console.log(`[Preview] Cached Shopify data covers all ${csvSkus.length} requested SKUs for ${shopDomain}`);
   }
 
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-  console.log(`[Preview] Shopify fetch complete: ${result.size} SKUs found in ${elapsed}s`);
-  setShopifyCache(shopDomain, result);
-  return result;
+  console.log(`[Preview] Shopify fetch complete: ${entry.data.size} SKUs found in ${elapsed}s`);
+  entry.expiresAt = Date.now() + SHOPIFY_CACHE_TTL;
+  setShopifyCache(shopDomain, entry);
+  return entry.data;
 }
 
 async function fetchFullProductScan(
@@ -312,14 +365,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const allFilteredOriginalSkus = new Set<string>();
 
     const streamStart = Date.now();
-    const { rows: csvRows } = await getCachedCsvRows(config.id, effectiveUrl, config.csvDelimiter, forceRefresh);
-    const streamTime = ((Date.now() - streamStart) / 1000).toFixed(1);
-    console.log(`[Preview] Got ${csvRows.length} cached rows in ${streamTime}s (forceRefresh=${forceRefresh})`);
+    // Feed desde la caché en disco: 1 descarga por TTL, luego lecturas locales
+    const feed = await getFeedFileWithInfo(config.id, effectiveUrl, { forceRefresh });
+    const feedPath = feed.path;
+    const feedWarning = feed.warning;
 
     let filteredCount = 0;
     const allFilteredSkus = new Set<string>();
 
-    for (const row of csvRows) {
+    // Pase 1 (unico): conteos globales + ventana de la pagina, en streaming.
+    // No se materializa el fichero (54MB/251k filas) ni se manda al navegador.
+    for await (const { row } of streamFile(feedPath, config.csvDelimiter)) {
       totalRows++;
 
       const sku = getField(row, "sku") || row["sku"] || "";
@@ -355,6 +411,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       pageItems.push({ row, sku, skuLower, category, ean, exclusion });
     }
 
+    const streamTime = ((Date.now() - streamStart) / 1000).toFixed(1);
+    console.log(`[Preview] Got ${totalRows} rows from feed in ${streamTime}s (forceRefresh=${forceRefresh}, page=${page}, filtered=${filteredTotal})`);
+
     const pageSkus = new Set(pageItems.map((p) => p.skuLower));
     const pageOriginalSkus = new Set(pageItems.map((p) => p.sku));
     // Use original-case SKUs for Shopify query (case-sensitive search), lowercase for local lookups
@@ -374,7 +433,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
     if (computeStats) {
       const importSeenSkus = new Set<string>();
-      for (const row of csvRows) {
+      // Pase 2: stats globales (creates/updates/...). Solo si se pidieron y
+      // con los datos de Shopify ya cargados — otro pase de 1.5s desde disco.
+      for await (const { row } of streamFile(feedPath, config.csvDelimiter)) {
         const sku = getField(row, "sku") || row["sku"] || "";
         if (!sku) continue;
         const skuLower = sku.toLowerCase();
@@ -498,6 +559,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       statsAvailable: computeStats,
       page,
       perPage,
+      ...(feedWarning ? { feedWarning } : {}),
     });
   } catch (e: any) {
     const errMsg = e instanceof Response

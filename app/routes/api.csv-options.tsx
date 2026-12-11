@@ -3,7 +3,7 @@ import { data } from "react-router";
 import { prisma, getOrCreateConfig, getEffectiveUrl, getSourceKey } from "~/lib/db.server";
 import { resolveFileUrl } from "~/lib/storage.server";
 import { fetchCSVSkus, fetchCSVCategories, fetchCSVBrands, fetchCSVHeaders } from "~/lib/csv-parser.server";
-import { getCachedCategories, getCachedBrands, getCachedSkus, getCachedHeaders } from "~/lib/csv-cache.server";
+import { getCachedCategories, getCachedBrands, getCachedSkus, getCachedHeaders, getFeedFile } from "~/lib/csv-cache.server";
 import { safeAuthenticate } from "~/shopify.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -42,7 +42,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   console.log(`[api.csv-options] configId=${config.id}, type=${type}, effectiveUrl=${getEffectiveUrl(config)?.substring(0, 60)}`);
   try {
-    const effectiveUrl = await resolveFileUrl(getEffectiveUrl(config));
+    const effectiveUrl = await getFeedFile(config.id, await resolveFileUrl(getEffectiveUrl(config)));
     if (type === "headers") {
       const headers = await getCachedHeaders(config.id, effectiveUrl, config.csvDelimiter || "auto");
       return data({ headers, total: headers.length });

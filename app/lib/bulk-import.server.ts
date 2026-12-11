@@ -6,6 +6,7 @@ import os from "node:os";
 import { prisma, getOrCreateConfig, getEffectiveUrl, getSourceKey, cleanupOldLogs, ensureSingleSession, ensureFreshToken, refreshAccessToken } from "./db.server";
 import { resolveFileUrl } from "./storage.server";
 import { streamFile, isExcluded, parseExcludeFieldRules, getExcludedFields, mappedSkuColumnsFrom } from "./csv-parser.server";
+import { getFeedFile } from "./csv-cache.server";
 import { getActivePriceRules, calculatePriceSync } from "./price-rules.server";
 import { checkDuplicate, logDuplicate, logExternalDuplicate } from "./duplicate-detection.server";
 import { rateLimitedGraphql } from "./import-locks.server";
@@ -1392,7 +1393,7 @@ async function prepareAndLaunch(
   const resumeFromLine = job.resumeFromLine || 0;
   let checkpointCounter = 0;
 
-  for await (const item of streamFile(await resolveFileUrl(getEffectiveUrl(config)), config.csvDelimiter, 3, undefined, { skuOf: (row) => (getField(row, columnMaps, "sku") || row["sku"] || "").trim(), mappedSkuColumns: mappedSkuColumnsFrom(columnMaps) })) {
+  for await (const item of streamFile(await getFeedFile(config.id, await resolveFileUrl(getEffectiveUrl(config))), config.csvDelimiter, 3, undefined, { skuOf: (row) => (getField(row, columnMaps, "sku") || row["sku"] || "").trim(), mappedSkuColumns: mappedSkuColumnsFrom(columnMaps) })) {
     const { row, lineNumber } = item;
 
     const sku = (getField(row, columnMaps, "sku") || row["sku"] || "").trim();
@@ -3738,7 +3739,7 @@ async function preScanCsv(
   const skuFilter = filterSkus ? new Set(filterSkus.split(",").map((s) => s.trim().toLowerCase())) : null;
   const catFilter = filterCategories ? new Set(filterCategories.split(",").map((s) => s.trim().toLowerCase())) : null;
 
-  for await (const item of streamFile(await resolveFileUrl(getEffectiveUrl(config)), config.csvDelimiter, 3, undefined, { skuOf: (row) => (getField(row, columnMaps, "sku") || row["sku"] || "").trim(), mappedSkuColumns: mappedSkuColumnsFrom(columnMaps) })) {
+  for await (const item of streamFile(await getFeedFile(config.id, await resolveFileUrl(getEffectiveUrl(config))), config.csvDelimiter, 3, undefined, { skuOf: (row) => (getField(row, columnMaps, "sku") || row["sku"] || "").trim(), mappedSkuColumns: mappedSkuColumnsFrom(columnMaps) })) {
     const { row } = item;
     const sku = (getField(row, columnMaps, "sku") || row["sku"] || "").trim();
     if (!sku) continue;

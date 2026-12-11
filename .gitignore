@@ -7,5 +7,7 @@ uploads/
 *.log
 .react-router/
 .shopify
+# caché en disco de feeds descargados (feeds grandes: 54MB/251k filas)
+feed-cache/
 # scripts de prueba/inspeccion locales (E2E, probes) — nunca se commitean
 scripts/_*

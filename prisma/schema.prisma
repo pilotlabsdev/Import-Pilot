@@ -66,6 +66,8 @@ model ImportConfig {
   excludeFieldRules String?
   filterPresets    String?  // JSON: [{ dataSource, fileName?, filterType, filterSkus, filterCategories }]
   planPaused       Boolean  @default(false) // Pausado por límite de plan en downgrade
+  lastGoodRowCount Int?     // Guardia anti-truncamiento: lineas del ultimo feed descargado completo (getFeedFile)
+  lastGoodFeedKey  String?  // sha1 de la URL a la que aplica lastGoodRowCount (cambiar URL = baseline nueva)
   lastImportAt    DateTime?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt

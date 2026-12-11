@@ -493,6 +493,60 @@ export async function* streamCSV(
   throw lastError || new Error("Error descargando CSV tras reintentos");
 }
 
+/**
+ * Descarga un feed a un fichero local con los bytes crudos, con la misma
+ * maquina de reintentos/TTFB que streamCSV (mismos mensajes de error → misma
+ * i18n via parseSystemError). Es el download de la caché en disco de feeds
+ * (getFeedFile): una vez descargado, preview/opciones/imports leen de disco
+ * sin volver a golpear al proveedor en cada peticion.
+ */
+export async function downloadFile(url: string, destPath: string, maxRetries: number = 3): Promise<void> {
+  assertNonEmptyUrl(url);
+  // Normalize Google Drive URLs to bypass viewer/consent page (igual que streamCSV)
+  if (url.includes("drive.google.com") && url.includes("export=download") && !url.includes("confirm=")) {
+    url = `${url}&confirm=t`;
+  }
+  url = normalizeGoogleSheetsUrl(url);
+  assertSupportedUrl(url);
+
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      const response = await fetchWithTtfbTimeout(url);
+      if (!response.ok) {
+        throw new Error(googleDownloadError(url, response.status) ?? `Error descargando CSV: ${response.status} ${response.statusText} — URL: ${url}`);
+      }
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("No se pudo leer el stream del CSV");
+
+      const fh = await fs.open(destPath, "w");
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await fh.write(Buffer.from(value));
+        }
+      } finally {
+        await fh.close();
+        await reader.cancel().catch(() => {});
+      }
+
+      const st = await fs.stat(destPath);
+      if (st.size === 0) throw new Error("CSV vacío");
+      return; // Éxito, salimos del bucle de reintentos
+    } catch (error: any) {
+      await fs.rm(destPath, { force: true }).catch(() => {});
+      rethrowIfTimeout(error);
+      lastError = error;
+      if (attempt < maxRetries) {
+        const wait = attempt * 2000;
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  }
+  throw lastError || new Error("Error descargando CSV tras reintentos");
+}
+
 export async function* streamCSVFromBuffer(
   content: Buffer,
   delimiter: string = "|"
