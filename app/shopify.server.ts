@@ -88,6 +88,11 @@ const shopify = shopifyApp({
   distribution: AppDistribution.AppStore,
   sessionStorage: new PrismaSessionStorage(prisma),
   billing: BILLING_PLANS,
+  // Debe coincidir con el `polarisUrl` de <AppProvider> en app.tsx: el preload
+  // del header Link y el <script> del CDN tienen que apuntar al mismo fichero.
+  // v4 por defecto cargaría polaris-2.js (tema Admin Next); fijamos 1.x para
+  // conservar la UI actual.
+  polarisUrl: "https://cdn.shopify.com/shopifycloud/polaris-1.js",
   future: {
     expiringOfflineAccessTokens: true,
   },

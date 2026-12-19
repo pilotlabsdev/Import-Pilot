@@ -41,6 +41,12 @@ function handleNavClick(e: React.MouseEvent<HTMLAnchorElement>) {
 const LAST_ROUTE_KEY = "ip_last_route";
 const VOLATILE_PARAMS = ["shop", "host", "id_token", "session_token", "hmac", "timestamp", "locale", "embedded", "session", "billing_id"];
 const RESTORE_COOLDOWN_MS = 30_000;
+// @shopify/shopify-app-react-router >=4 inyecta por defecto polaris-2.js (nuevo
+// tema Admin Next, cambia la UI). Fijamos polaris-1.js = MISMO fichero que ya
+// cargaba la v2 (polaris.js) para conservar la apariencia actual. Debe
+// coincidir con el `polarisUrl` de shopifyApp() en shopify.server.ts (script
+// + preload del header Link).
+const POLARIS_1_URL = "https://cdn.shopify.com/shopifycloud/polaris-1.js";
 let docLoaded = false;
 let lastRestoreAt = 0;
 
@@ -378,14 +384,14 @@ export default function App() {
 
   if (!hasPlan) {
     return (
-      <AppProvider apiKey={apiKey}>
+      <AppProvider apiKey={apiKey} polarisUrl={POLARIS_1_URL}>
         <Outlet />
       </AppProvider>
     );
   }
 
   return (
-    <AppProvider apiKey={apiKey}>
+    <AppProvider apiKey={apiKey} polarisUrl={POLARIS_1_URL}>
       <TutorialProvider>
         <ReconnectingOverlay />
         <ClientOnly>
